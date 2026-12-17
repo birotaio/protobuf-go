@@ -145,7 +145,9 @@ func (d decoder) unmarshalMessage(m protoreflect.Message, skipTypeURL bool) erro
 
 	var seenNums set.Ints
 	var seenOneofs set.Ints
+	var seenPromoted map[protoreflect.FullName]bool
 	fieldDescs := messageDesc.Fields()
+	embeds := embedPlanFor(messageDesc)
 	for {
 		// Read field name.
 		tok, err := d.Read()
@@ -193,6 +195,23 @@ func (d decoder) unmarshalMessage(m protoreflect.Message, skipTypeURL bool) erro
 			}
 		}
 
+		// Fields promoted from embed fields are set on the embedded message.
+		target := m
+		var promoted *embedPath
+		if fd == nil && embeds != nil {
+			e, ok := embeds.lookup(name, false)
+			if !ok {
+				e, ok = embeds.lookup(name, true)
+			}
+			if ok {
+				promoted = &e
+				fd = e.leaf
+				for _, efd := range e.path {
+					target = target.Mutable(efd).Message()
+				}
+			}
+		}
+
 		if fd == nil {
 			// Field is unknown.
 			if d.opts.DiscardUnknown {
@@ -205,11 +224,21 @@ func (d decoder) unmarshalMessage(m protoreflect.Message, skipTypeURL bool) erro
 		}
 
 		// Do not allow duplicate fields.
-		num := uint64(fd.Number())
-		if seenNums.Has(num) {
-			return d.newError(tok.Pos(), "duplicate field %v", tok.RawString())
+		if promoted != nil {
+			if seenPromoted == nil {
+				seenPromoted = map[protoreflect.FullName]bool{}
+			}
+			if seenPromoted[fd.FullName()] {
+				return d.newError(tok.Pos(), "duplicate field %v", tok.RawString())
+			}
+			seenPromoted[fd.FullName()] = true
+		} else {
+			num := uint64(fd.Number())
+			if seenNums.Has(num) {
+				return d.newError(tok.Pos(), "duplicate field %v", tok.RawString())
+			}
+			seenNums.Set(num)
 		}
-		seenNums.Set(num)
 
 		// No need to set values for JSON null unless the field type is
 		// google.protobuf.Value or google.protobuf.NullValue.
@@ -220,27 +249,38 @@ func (d decoder) unmarshalMessage(m protoreflect.Message, skipTypeURL bool) erro
 
 		switch {
 		case fd.IsList():
-			list := m.Mutable(fd).List()
+			list := target.Mutable(fd).List()
 			if err := d.unmarshalList(list, fd); err != nil {
 				return err
 			}
 		case fd.IsMap():
-			mmap := m.Mutable(fd).Map()
+			mmap := target.Mutable(fd).Map()
 			if err := d.unmarshalMap(mmap, fd); err != nil {
+				return err
+			}
+		case embeds != nil && isEmbedField(fd):
+			// Merged rather than replaced, so promoted fields read before it are kept.
+			if err := d.unmarshalMessage(target.Mutable(fd).Message(), false); err != nil {
 				return err
 			}
 		default:
 			// If field is a oneof, check if it has already been set.
 			if od := fd.ContainingOneof(); od != nil {
-				idx := uint64(od.Index())
-				if seenOneofs.Has(idx) {
-					return d.newError(tok.Pos(), "error parsing %s, oneof %v is already set", tok.RawString(), od.FullName())
+				if promoted != nil {
+					if target.WhichOneof(od) != nil {
+						return d.newError(tok.Pos(), "error parsing %s, oneof %v is already set", tok.RawString(), od.FullName())
+					}
+				} else {
+					idx := uint64(od.Index())
+					if seenOneofs.Has(idx) {
+						return d.newError(tok.Pos(), "error parsing %s, oneof %v is already set", tok.RawString(), od.FullName())
+					}
+					seenOneofs.Set(idx)
 				}
-				seenOneofs.Set(idx)
 			}
 
 			// Required or optional fields.
-			if err := d.unmarshalSingular(m, fd); err != nil {
+			if err := d.unmarshalSingular(target, fd); err != nil {
 				return err
 			}
 		}

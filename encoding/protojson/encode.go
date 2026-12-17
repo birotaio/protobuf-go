@@ -244,22 +244,43 @@ func (e encoder) marshalMessage(m protoreflect.Message, typeURL string) error {
 	e.StartObject()
 	defer e.EndObject()
 
-	var fields order.FieldRanger = m
-	switch {
-	case e.opts.EmitUnpopulated:
-		fields = unpopulatedFieldRanger{Message: m, skipNull: false}
-	case e.opts.EmitDefaultValues:
-		fields = unpopulatedFieldRanger{Message: m, skipNull: true}
-	}
+	fields := e.fieldRanger(m)
 	if typeURL != "" {
 		fields = typeURLFieldRanger{fields, typeURL}
 	}
 
+	return e.marshalFields(fields, embedPlanFor(m.Descriptor()), nil)
+}
+
+func (e encoder) fieldRanger(m protoreflect.Message) order.FieldRanger {
+	switch {
+	case e.opts.EmitUnpopulated:
+		return unpopulatedFieldRanger{Message: m, skipNull: false}
+	case e.opts.EmitDefaultValues:
+		return unpopulatedFieldRanger{Message: m, skipNull: true}
+	}
+	return m
+}
+
+// marshalFields writes the fields into the current JSON object. Embed fields are
+// flattened: their promoted fields, as resolved by plan, are written in place.
+func (e encoder) marshalFields(fields order.FieldRanger, plan *embedPlan, path []protoreflect.FieldDescriptor) error {
 	var err error
 	order.RangeFields(fields, order.IndexNameFieldOrder, func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if plan != nil && isEmbedField(fd) {
+			if !v.IsValid() {
+				return true
+			}
+			err = e.marshalFields(e.fieldRanger(v.Message()), plan, append(path[:len(path):len(path)], fd))
+			return err == nil
+		}
+
 		name := fd.JSONName()
 		if e.opts.UseProtoNames {
 			name = fd.TextName()
+		}
+		if len(path) > 0 && !plan.promotes(name, e.opts.UseProtoNames, path, fd) {
+			return true
 		}
 
 		if err = e.WriteName(name); err != nil {
